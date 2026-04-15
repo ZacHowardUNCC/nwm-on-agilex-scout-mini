@@ -6,5 +6,7 @@ logs
 .ipynb_checkpoints
 models
 nwm/data
-data_splits/**/dataset*.pkl
 data
+output_test
+kitchen_results_test
+data_splits/**/dataset*.pkl

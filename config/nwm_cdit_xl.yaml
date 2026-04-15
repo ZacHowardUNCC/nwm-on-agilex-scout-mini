@@ -5,7 +5,7 @@ results_dir: logs
 train: True
 batch_size: 16
 num_workers: 12
-model: CDiT-B/2
+model: CDiT-S/2
 lr: 8e-5
 
 # normalization for the action space
@@ -43,4 +43,9 @@ datasets:
     data_folder: data/scand
     train: data_splits/scand/train
     test: data_splits/scand/test
+    goals_per_obs: 4
+  kitchen:
+    data_folder: data/kitchen
+    train: data_splits/kitchen/train/
+    test: data_splits/kitchen/test/
     goals_per_obs: 4

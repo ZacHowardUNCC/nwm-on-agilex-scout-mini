@@ -3,7 +3,7 @@
 #
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
-#from distributed import init_distributed
+from distributed import init_distributed
 import torch
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -35,7 +35,7 @@ def save_image(output_file, img, unnormalize_img):
     image.save(output_file)
     
     
-def get_dataset_eval(config, dataset_name, eval_type, predefined_index=True):
+def get_dataset_eval(config, dataset_name, eval_type, predefined_index=True, required_pred_steps=None, load_gt_images=True):
     data_config = config["eval_datasets"][dataset_name]    
     if predefined_index:
         predefined_index = f"data_splits/{dataset_name}/test/{eval_type}.pkl"
@@ -57,7 +57,9 @@ def get_dataset_eval(config, dataset_name, eval_type, predefined_index=True):
                 transform=misc.transform,
                 goals_per_obs=4,
                 predefined_index=predefined_index,
-                traj_names='traj_names.txt'
+                traj_names='traj_names.txt',
+                required_pred_steps=required_pred_steps,
+                load_gt_images=load_gt_images,
             )
     
     return dataset
@@ -67,8 +69,9 @@ def model_forward_wrapper(all_models, curr_obs, curr_delta, num_timesteps, laten
     model, diffusion, vae = all_models
     x = curr_obs.to(device)
     y = curr_delta.to(device)
+    autocast_enabled = device.type == 'cuda'
 
-    with torch.amp.autocast('cuda', enabled=True, dtype=torch.bfloat16):
+    with torch.amp.autocast(device_type=device.type, enabled=autocast_enabled, dtype=torch.bfloat16):
         B, T = x.shape[:2]
 
         if rel_t is None:
@@ -105,18 +108,24 @@ def generate_rollout(args, output_dir, rollout_fps, idxs, all_models, obs_image,
         curr_obs = curr_obs[:, 1:] # remove first observation
         visualize_preds(output_dir, idxs, i, x_pred_pixels)
 
-def generate_time(args, output_dir, idxs, all_models, obs_image, gt_output, delta, secs, num_cond, device):
+def generate_time(args, output_dir, idxs, all_models, obs_image, gt_output, delta, secs, num_cond, device, valid_pred_steps):
     eval_timesteps = [sec*args.input_fps for sec in secs]
     for sec, timestep in zip(secs, eval_timesteps):
-        curr_delta = delta[:, :timestep].sum(dim=1, keepdim=True)
+        valid_mask = valid_pred_steps >= timestep
+        if not valid_mask.any():
+            continue
+        valid_idxs = idxs[valid_mask]
+        valid_obs_image = obs_image[valid_mask]
+        valid_delta = delta[valid_mask]
         if args.gt:
-            x_pred_pixels = gt_output[:, timestep-1].clone().to(device)
+            x_pred_pixels = gt_output[valid_mask, timestep-1].clone().to(device)
         else:
-            x_pred_pixels = model_forward_wrapper(all_models, obs_image, curr_delta, timestep, args.latent_size, num_cond=num_cond, num_goals=1, device=device)
-        visualize_preds(output_dir, idxs, sec, x_pred_pixels)
+            curr_delta = valid_delta[:, :timestep].sum(dim=1, keepdim=True)
+            x_pred_pixels = model_forward_wrapper(all_models, valid_obs_image, curr_delta, timestep, args.latent_size, num_cond=num_cond, num_goals=1, device=device)
+        visualize_preds(output_dir, valid_idxs, sec, x_pred_pixels)
 
 def visualize_preds(output_dir, idxs, sec, x_pred_pixels):
-    for batch_idx, sample_idx in enumerate(idxs.squeeze()):
+    for batch_idx, sample_idx in enumerate(idxs.flatten()):
         sample_idx = int(sample_idx.item())
         sample_folder = os.path.join(output_dir, f'id_{sample_idx}')
         os.makedirs(sample_folder, exist_ok=True)
@@ -125,9 +134,17 @@ def visualize_preds(output_dir, idxs, sec, x_pred_pixels):
 
 @torch.no_grad
 def main(args):
-    _, _, device, _ = init_distributed()
+    use_distributed = False
+    if torch.cuda.is_available():
+        _, _, device, use_distributed = init_distributed()
+    else:
+        device = 'cpu'
+        print("CUDA not available, running inference on CPU in single-process mode.")
     print(args)
     device = torch.device(device)
+    if device.type == 'cpu' and args.num_workers > 0:
+        print(f"CPU mode detected; overriding num_workers from {args.num_workers} to 0.")
+        args.num_workers = 0
     num_tasks = dist.get_world_size()
     global_rank = dist.get_rank()
     exp_eval = args.exp
@@ -154,6 +171,9 @@ def main(args):
 
     latent_size = config['image_size'] // 8
     args.latent_size = config['image_size'] // 8
+    required_pred_steps = config["eval_len_traj_pred"]
+    if args.eval_type == 'time' and args.num_sec_eval > 0:
+        required_pred_steps = (2 ** (args.num_sec_eval - 1)) * args.input_fps
 
     num_cond = config['context_size']
     print("loading")
@@ -164,10 +184,18 @@ def main(args):
         print(model.load_state_dict(ckp["ema"], strict=True))
         model.eval()
         model.to(device)
-        model = torch.compile(model)
+        try:
+            model = torch.compile(model)
+            print("Model compiled successfully")
+        except Exception as exc:
+            print(f"torch.compile failed, continuing without it: {exc}")
         diffusion = create_diffusion(str(250))
         vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-ema").to(device)
-        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[device], find_unused_parameters=False)
+        if use_distributed:
+            ddp_kwargs = {"find_unused_parameters": False}
+            if device.type == 'cuda':
+                ddp_kwargs["device_ids"] = [device]
+            model = torch.nn.parallel.DistributedDataParallel(model, **ddp_kwargs)
         model_lst = (model, diffusion, vae)
 
     # Loading Datasets
@@ -175,7 +203,14 @@ def main(args):
     datasets = {}
 
     for dataset_name in dataset_names:
-        dataset_val = get_dataset_eval(config, dataset_name, args.eval_type, predefined_index=True)
+        dataset_val = get_dataset_eval(
+            config,
+            dataset_name,
+            args.eval_type,
+            predefined_index=True,
+            required_pred_steps=required_pred_steps,
+            load_gt_images=bool(args.gt),
+        )
 
         if len(dataset_val) % num_tasks != 0:
             print('Warning: Enabling distributed evaluation with an eval dataset not divisible by process number. '
@@ -188,7 +223,7 @@ def main(args):
                             dataset_val, sampler=sampler_val,
                             batch_size=args.batch_size,
                             num_workers=args.num_workers,
-                            pin_memory=True,
+                            pin_memory=device.type == 'cuda',
                             drop_last=False
                         )
         datasets[dataset_name] = curr_data_loader
@@ -202,8 +237,8 @@ def main(args):
         os.makedirs(dataset_save_output_dir, exist_ok=True)
         curr_data_loader = datasets[dataset_name]
         
-        for data_iter_step, (idxs, obs_image, gt_image, delta) in enumerate(metric_logger.log_every(curr_data_loader, print_freq, header)):
-            with torch.amp.autocast('cuda', enabled=True, dtype=torch.bfloat16):
+        for data_iter_step, (idxs, obs_image, gt_image, delta, valid_pred_steps) in enumerate(metric_logger.log_every(curr_data_loader, print_freq, header)):
+            with torch.amp.autocast(device_type=device.type, enabled=device.type == 'cuda', dtype=torch.bfloat16):
                 obs_image = obs_image[:, -num_cond:].to(device)
                 gt_image = gt_image.to(device)
                 num_cond = config["context_size"]
@@ -216,7 +251,7 @@ def main(args):
                     secs = np.array([2**i for i in range(0, args.num_sec_eval)])
                     curr_time_output_dir = os.path.join(dataset_save_output_dir, 'time')
                     os.makedirs(curr_time_output_dir, exist_ok=True)
-                    generate_time(args, curr_time_output_dir, idxs, model_lst, obs_image, gt_image, delta, secs, num_cond, device)
+                    generate_time(args, curr_time_output_dir, idxs, model_lst, obs_image, gt_image, delta, secs, num_cond, device, valid_pred_steps)
     
 
 if __name__ == "__main__":

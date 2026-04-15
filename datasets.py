@@ -127,8 +127,11 @@ class BaseDataset(Dataset):
         return len(self.index_to_data)
 
     def _compute_actions(self, traj_data, curr_time, goal_time):
+        return self._compute_actions_for_horizon(traj_data, curr_time, goal_time, self.len_traj_pred)
+
+    def _compute_actions_for_horizon(self, traj_data, curr_time, goal_time, num_pred_steps):
         start_index = curr_time
-        end_index = curr_time + self.len_traj_pred + 1
+        end_index = curr_time + num_pred_steps + 1
         yaw = traj_data["yaw"][start_index:end_index]
         positions = traj_data["position"][start_index:end_index]
         goal_pos = traj_data["position"][goal_time]
@@ -137,11 +140,8 @@ class BaseDataset(Dataset):
         if len(yaw.shape) == 2:
             yaw = yaw.squeeze(1)
 
-        if yaw.shape != (self.len_traj_pred + 1,):
-            raise ValueError("is used?")
-            # const_len = self.len_traj_pred + 1 - yaw.shape[0]
-            # yaw = np.concatenate([yaw, np.repeat(yaw[-1], const_len)])
-            # positions = np.concatenate([positions, np.repeat(positions[-1][None], const_len, axis=0)], axis=0)
+        if yaw.shape[0] < 2:
+            raise ValueError("Need at least one future step to compute actions.")
 
         waypoints_pos = to_local_coords(positions, positions[0], yaw[0])
         waypoints_yaw = angle_difference(yaw[0], yaw)
@@ -225,34 +225,51 @@ class EvalDataset(BaseDataset):
         normalize: bool = True,
         predefined_index: list = None,
         goals_per_obs: int = 1,
+        required_pred_steps: int = None,
+        load_gt_images: bool = True,
     ):
         super().__init__(data_folder, data_split_folder, dataset_name, image_size, min_dist_cat, max_dist_cat,
             len_traj_pred, traj_stride, context_size, transform, traj_names, normalize, predefined_index, goals_per_obs)
+        self.required_pred_steps = required_pred_steps or len_traj_pred
+        self.load_gt_images = load_gt_images
   
     def __getitem__(self, i: int) -> Tuple[torch.Tensor]:
         try:
             f_curr, curr_time, _, _ = self.index_to_data[i]
             context_times = list(range(curr_time - self.context_size + 1, curr_time + 1))
-            pred_times = list(range(curr_time + 1, curr_time + self.len_traj_pred + 1))
             
             context = [(f_curr, t) for t in context_times]
-            pred = [(f_curr, t) for t in pred_times]
-
             obs_image = torch.stack([self.transform(Image.open(get_data_path(self.data_folder, f, t))) for f, t in context])
-            pred_image = torch.stack([self.transform(Image.open(get_data_path(self.data_folder, f, t))) for f, t in pred])
 
             curr_traj_data = self._get_trajectory(f_curr)
+            max_available_pred = min(self.required_pred_steps, len(curr_traj_data["position"]) - curr_time - 1)
+            if max_available_pred < 1:
+                raise ValueError(f"No future steps available for {f_curr} at t={curr_time}.")
+
+            if self.load_gt_images:
+                pred_times = list(range(curr_time + 1, curr_time + max_available_pred + 1))
+                pred = [(f_curr, t) for t in pred_times]
+                pred_image = torch.stack([self.transform(Image.open(get_data_path(self.data_folder, f, t))) for f, t in pred])
+                if max_available_pred < self.required_pred_steps:
+                    pad_frames = pred_image[-1:].repeat(self.required_pred_steps - max_available_pred, 1, 1, 1)
+                    pred_image = torch.cat((pred_image, pad_frames), dim=0)
+            else:
+                pred_image = torch.zeros((self.required_pred_steps, *obs_image.shape[1:]), dtype=obs_image.dtype)
 
             # Compute actions
-            actions, _ = self._compute_actions(curr_traj_data, curr_time, np.array([curr_time+1])) # last argument is dummy goal
+            actions, _ = self._compute_actions_for_horizon(curr_traj_data, curr_time, np.array([curr_time+1]), max_available_pred) # last argument is dummy goal
             actions[:, :2] = normalize_data(actions[:, :2], self.ACTION_STATS)
             delta = get_delta_np(actions)
+            if max_available_pred < self.required_pred_steps:
+                pad_delta = np.zeros((self.required_pred_steps - max_available_pred, delta.shape[1]), dtype=delta.dtype)
+                delta = np.concatenate((delta, pad_delta), axis=0)
 
             return (
                 torch.tensor([i], dtype=torch.float32), # for logging purposes
                 torch.as_tensor(obs_image, dtype=torch.float32),
                 torch.as_tensor(pred_image, dtype=torch.float32),
                 torch.as_tensor(delta, dtype=torch.float32),
+                torch.tensor(max_available_pred, dtype=torch.int64),
             )
         except Exception as e:
             print(f"Exception in {self.dataset_name}", e)

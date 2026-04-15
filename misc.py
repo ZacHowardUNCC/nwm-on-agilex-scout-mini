@@ -139,7 +139,18 @@ def get_data_path(data_folder: str, f: str, time: int, data_type: str = "image")
         "image": ".jpg",
         # add more data types here
     }
-    return os.path.join(data_folder, f, f"{str(time)}{data_ext[data_type]}")
+    # Try .jpg first (numeric naming: 0.jpg, 1.jpg, ...)
+    jpg_path = os.path.join(data_folder, f, f"{str(time)}{data_ext[data_type]}")
+    if os.path.exists(jpg_path):
+        return jpg_path
+    
+    # Fall back to .png with t prefix (t0000.png, t0001.png, ...)
+    png_path = os.path.join(data_folder, f, f"t{str(time).zfill(4)}.png")
+    if os.path.exists(png_path):
+        return png_path
+    
+    # If neither exists, return the jpg path (will error if accessed)
+    return jpg_path
 
 def yaw_rotmat(yaw: float) -> np.ndarray:
     return np.array(

@@ -33,3 +33,7 @@ eval_datasets:
     data_folder: /checkpoint/amaia/video/amirbar/processed_datasets/go_stanford
     test: data_splits/go_stanford/test/
     goals_per_obs: 4
+  kitchen:
+    data_folder: data/kitchen
+    test: data_splits/kitchen/test/
+    goals_per_obs: 4

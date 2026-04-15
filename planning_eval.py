@@ -15,6 +15,7 @@ import numpy as np
 import lpips
 import torchvision.utils as vutils
 import matplotlib.pyplot as plt
+import time
 
 from diffusers.models import AutoencoderKL
 
@@ -192,9 +193,21 @@ class WM_Planning_Evaluator:
         model.load_state_dict(ckp["ema"], strict=True)
         model.eval()
         model.to(self.device)
-        self.model = torch.compile(model)
+        
+        # Try to use torch.compile, fall back to regular model if it fails
+        if getattr(self.args, "no_compile", False):
+            print("Skipping torch.compile")
+            self.model = model
+        else:
+            try:
+                self.model = torch.compile(model)
+                print("✓ Model compiled successfully")
+            except Exception as e:
+                print(f"⚠️  torch.compile failed, using regular model: {e}")
+                self.model = model
+        
         self.diffusion = create_diffusion(str(250))
-        self.vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-ema").to(device)
+        self.vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-ema").to(self.device)
         self.model = torch.nn.parallel.DistributedDataParallel(self.model, device_ids=[self.device], find_unused_parameters=False)
         self.model_without_ddp = self.model.module
          
@@ -204,6 +217,7 @@ class WM_Planning_Evaluator:
         self.topk = self.args.topk
         self.opt_steps = self.args.opt_steps
         self.num_repeat_eval = self.args.num_repeat_eval
+        self.eval_chunk_size = self.args.eval_chunk_size
         self.action_dim = 3 # hardcoded (delta_x, delta_y, delta_yaw)
 
     def init_mu_sigma(self, obs_0, traj_len):
@@ -218,12 +232,14 @@ class WM_Planning_Evaluator:
         idx_string = "_".join(map(str, idxs.flatten().int().tolist())) 
         image_plot_dir = os.path.join(dataset_save_output_dir, 'plots')
         os.makedirs(image_plot_dir, exist_ok=True)
+        print(f"Planning sample(s) {idx_string} with {self.num_samples} candidates, topk={self.topk}, repeats={self.num_repeat_eval}")
         
         n_evals = obs_image.shape[0]
         mu, sigma = self.init_mu_sigma(obs_image, len_traj_pred)
         mu, sigma = mu.to(self.device), sigma.to(self.device)
 
         for i in range(self.opt_steps):
+            step_start = time.time()
             losses = []
             for traj in range(n_evals):
                 traj_id = int(idxs.flatten()[traj].item())
@@ -235,32 +251,9 @@ class WM_Planning_Evaluator:
                 deltas = torch.cat((deltas, delta_yaw.to(deltas.device)), dim=-1)
                 deltas[:, -1, -1] += sample[:, -1] * np.pi
 
-                cur_obs_image = obs_image[traj].unsqueeze(0).repeat(self.num_samples, 1, 1, 1, 1) 
-                cur_goal_image = goal_image[traj].unsqueeze(0).repeat(self.args.num_samples, 1, 1, 1, 1).squeeze(1)
-                
-                # WM is stochastic, so we can repeat the evaluation of each trajectory and average to reduce variance
-                if self.num_repeat_eval * self.num_samples > 120:
-                    cur_losses = []
-                    for r in range(self.num_repeat_eval):
-                        preds = self.autoregressive_rollout(cur_obs_image, deltas, self.args.rollout_stride)
-                        preds = preds[:, -1] # take the last predicted image
-                        loss = self.loss_fn(preds.to(self.device), cur_goal_image.to(self.device)).flatten(0)
-                        cur_losses.append(loss)
-
-                    loss = torch.stack(cur_losses).mean(dim=0)
-                else:
-                    expanded_deltas = deltas.repeat(self.num_repeat_eval, 1, 1) 
-                    expanded_obs_image = cur_obs_image.repeat(self.num_repeat_eval, 1, 1, 1, 1) 
-                    expanded_goal_image = cur_goal_image.repeat(self.num_repeat_eval, 1, 1, 1) 
-
-                    preds = self.autoregressive_rollout(expanded_obs_image, expanded_deltas, self.args.rollout_stride)
-                    preds = preds[:, -1]
-
-                    loss = self.loss_fn(preds.to(self.device), expanded_goal_image.to(self.device)).flatten(0)
-                    loss = loss.view(self.num_repeat_eval, -1)
-                    loss = loss.mean(dim=0)
-
-                    preds = preds[:self.args.num_samples]
+                cur_obs_image = obs_image[traj].unsqueeze(0)
+                cur_goal_image = goal_image[traj].unsqueeze(0).squeeze(1)
+                loss, preds = self.score_action_sequences(cur_obs_image, cur_goal_image, deltas)
 
                 sorted_idx = torch.argsort(loss)
                 topk_idx = sorted_idx[:self.topk]
@@ -271,6 +264,7 @@ class WM_Planning_Evaluator:
 
                 if self.args.plot:
                     self.visualize_trajectories(dataset_name, gt_actions, image_plot_dir, i, traj, traj_id, deltas, cur_obs_image, cur_goal_image, preds, loss, topk_idx)                    
+            print(f"Completed CEM iteration {i + 1}/{self.opt_steps} for sample(s) {idx_string} in {time.time() - step_start:.2f}s")
         
         # Final rollout 
         deltas = mu[:, :2]
@@ -297,6 +291,40 @@ class WM_Planning_Evaluator:
         pred_actions = get_action_torch(deltas[:, :, :2], ACTION_STATS_TORCH)
         pred_yaw = deltas[:, :, -1].sum(1)
         return pred_actions, pred_yaw
+
+    def score_action_sequences(self, obs_image, goal_image, deltas):
+        losses = []
+        preds_for_plot = []
+        num_candidates = deltas.shape[0]
+        chunk_size = max(1, self.eval_chunk_size)
+        total_chunks = (num_candidates + chunk_size - 1) // chunk_size
+
+        for r in range(self.num_repeat_eval):
+            chunk_losses = []
+            chunk_preds = []
+            for start in range(0, num_candidates, chunk_size):
+                end = min(start + chunk_size, num_candidates)
+                curr_chunk = end - start
+                chunk_idx = start // chunk_size + 1
+                print(f"  Repeat {r + 1}/{self.num_repeat_eval}, chunk {chunk_idx}/{total_chunks}, candidates {start}:{end}")
+                chunk_deltas = deltas[start:end]
+                chunk_obs_image = obs_image.expand(curr_chunk, -1, -1, -1, -1)
+                chunk_goal_image = goal_image.expand(curr_chunk, -1, -1, -1)
+
+                preds = self.autoregressive_rollout(chunk_obs_image, chunk_deltas, self.args.rollout_stride)
+                preds = preds[:, -1]
+                loss = self.loss_fn(preds.to(self.device), chunk_goal_image.to(self.device)).flatten(0)
+                chunk_losses.append(loss)
+                if r == 0:
+                    chunk_preds.append(preds)
+
+            losses.append(torch.cat(chunk_losses, dim=0))
+            if r == 0:
+                preds_for_plot = chunk_preds
+
+        loss = torch.stack(losses).mean(dim=0)
+        preds = torch.cat(preds_for_plot, dim=0) if preds_for_plot else None
+        return loss, preds
 
     def visualize_trajectories(self, dataset_name, gt_actions, image_plot_dir, i, traj, traj_id, deltas, cur_obs_image, cur_goal_image, preds, loss, topk_idx):
         img_for_plotting = torch.cat([cur_goal_image[0:1].to(self.device), preds])
@@ -366,6 +394,7 @@ class WM_Planning_Evaluator:
             
             curr_data_loader = self.datasets[dataset_name]
             for (idxs, obs_image, goal_image, gt_actions, goal_pos) in metric_logger.log_every(curr_data_loader, 1, header):
+                print(f"Starting evaluation sample ids {idxs.flatten().int().tolist()} in dataset {dataset_name}")
                 obs_image = obs_image[:, -self.num_cond:]
                 with torch.amp.autocast('cuda', enabled=True, dtype=torch.bfloat16):
                     pred_actions, pred_yaw = self.generate_actions(eval_save_output_dir, dataset_name, idxs, obs_image, goal_image, gt_actions, self.config["trajectory_eval_len_traj_pred"])
@@ -431,6 +460,8 @@ if __name__ == "__main__":
     parser.add_argument("--topk", type=int, default=5, help="top k samples to take mean and var for CEM")
     parser.add_argument("--opt_steps", type=int, default=15, help="num iterations for CEM")
     parser.add_argument("--num_repeat_eval", type=int, default=1, help="number of evals for one action")
+    parser.add_argument("--eval_chunk_size", type=int, default=8, help="how many candidate action sequences to score at once")
+    parser.add_argument('--no_compile', action='store_true', default=False, help='skip torch.compile')
     parser.add_argument('--plot', action='store_true', default=False)
     args = parser.parse_args()
     

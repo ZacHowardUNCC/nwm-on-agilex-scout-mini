@@ -16,3 +16,6 @@ go_stanford:
 
 sacson:
   metric_waypoint_spacing: 0.255
+
+kitchen:
+  metric_waypoint_spacing: 0.1
