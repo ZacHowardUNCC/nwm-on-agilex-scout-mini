@@ -66,7 +66,7 @@ def load_model_bundle(config, checkpoint_name, device, compile_model=True):
     else:
         print("Skipping torch.compile")
 
-    diffusion = create_diffusion(str(250))
+    diffusion = create_diffusion(str(20))
     vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-ema").to(device)
     return model, diffusion, vae, latent_size, num_cond
 
