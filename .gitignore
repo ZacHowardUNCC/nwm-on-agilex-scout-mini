@@ -10,3 +10,5 @@ data
 output_test
 kitchen_results_test
 data_splits/**/dataset*.pkl
+venv
+Miniforge3-Linux-aarch64.sh
